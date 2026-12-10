@@ -395,9 +395,12 @@ def build_output(stations, hist, out, brands=None):
                 below = sum(1 for x in ser if x < val)
                 e["pct"] = round(100 * below / len(ser))
                 e["lo"], e["hi"] = min(ser), max(ser)
+                srt = sorted(ser)
+                e["dc"] = [srt[min(len(srt) - 1, round(q * (len(srt) - 1) / 10))] for q in range(11)]
                 full = s_se[f]
                 if len(full) >= 8 and full[-8] is not None:
                     e["d7"] = val - full[-8]
+                    e["p7"] = full[-8]
             if "wd" in s_st.get(f, {}):
                 e["wd"] = s_st[f]["wd"]
             if e:

@@ -95,7 +95,63 @@ const store = {
 let loc = store.get("loc", PARIS);
 let fuel = store.get("fuel", "Gazole");
 let sortBy = store.get("sort", "prix");
-let meta = null, tiles = {}, htiles = {}, shown = [];
+let meta = null, tiles = {}, htiles = {}, shown = [], live = {key:null, at:0, data:null, ok:false};
+const API = "https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/prix-des-carburants-en-france-flux-instantane-v2/records";
+const API_FUELS = {Gazole:"gazole", E10:"e10", SP98:"sp98", SP95:"sp95", E85:"e85", GPLc:"gplc"};
+
+// Heure de Paris "AAAA-MM-JJ hh:mm" (le flux officiel l'étiquette à tort en UTC) -> epoch en secondes
+function parisEpoch(str){
+  const m = /(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)/.exec(str||""); if(!m) return null;
+  const utc = Date.UTC(+m[1], m[2]-1, +m[3], +m[4], +m[5]);
+  const f = new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Paris",hourCycle:"h23",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+  const pp = Object.fromEntries(f.formatToParts(new Date(utc)).map(x=>[x.type,x.value]));
+  const off = Date.UTC(+pp.year, pp.month-1, +pp.day, +pp.hour, +pp.minute) - utc;
+  return Math.round((utc - off)/1000);
+}
+
+// Prix en direct depuis l'API officielle, pour le cercle affiché (mis en cache 5 min)
+async function fetchLive(){
+  const key = loc.lat.toFixed(4)+","+loc.lon.toFixed(4)+","+loc.r;
+  if(live.key===key && Date.now()-live.at < 5*60000) return live.ok;
+  const sel = "id,geom,cp,adresse,ville,horaires_automate_24_24,carburants_rupture_temporaire,"+Object.values(API_FUELS).map(f=>f+"_prix,"+f+"_maj").join(",");
+  const where = `within_distance(geom, geom'POINT(${loc.lon} ${loc.lat})', ${loc.r}km)`;
+  const url = off => `${API}?limit=100&offset=${off}&select=${encodeURIComponent(sel)}&where=${encodeURIComponent(where)}`;
+  try{
+    const first = await getJSON(url(0));
+    let rows = first.results || [];
+    const n = Math.min(first.total_count||0, 2000);
+    const rest = [];
+    for(let off=100; off<n; off+=100) rest.push(getJSON(url(off)).then(r=>r.results||[]));
+    for(const r of await Promise.all(rest)) rows = rows.concat(r);
+    const data = {};
+    for(const r of rows){
+      const p = {};
+      for(const [F,f] of Object.entries(API_FUELS)){
+        const v = r[f+"_prix"], t = parisEpoch(r[f+"_maj"]);
+        if(v && t) p[F] = [Math.round(v*1000), t];
+      }
+      const tmp = String(r.carburants_rupture_temporaire||"").split(/[;,]/).map(x=>x.trim()).filter(x=>FUELS[x]);
+      tmp.forEach(f=>delete p[f]);
+      data[String(r.id)] = {p, r:tmp, au:r.horaires_automate_24_24==="Oui"?1:0,
+        a:r.geom&&r.geom.lat, o:r.geom&&r.geom.lon, cp:r.cp||"", ad:r.adresse||"", v:r.ville||""};
+    }
+    live = {key, at:Date.now(), data, ok:true};
+  }catch(e){ live = {key, at:Date.now(), data:null, ok:false}; }
+  return live.ok;
+}
+
+// Recalcule les repères "bas/haut pour elle" et la variation 7 j avec le prix en direct
+function restat(s){
+  if(!s.s) return s;
+  const out = {};
+  for(const [f,e] of Object.entries(s.s)){
+    const x = {...e}, cur = s.p[f] && s.p[f][0];
+    if(cur && e.dc){ let k=0; while(k<10 && e.dc[k+1]<cur) k++; x.pct = Math.round(10*k + (e.dc[k+1]>e.dc[k] ? 10*Math.min(1,Math.max(0,(cur-e.dc[k])/(e.dc[k+1]-e.dc[k]))) : 0)); if(cur<=e.dc[0]) x.pct=0; }
+    if(cur && e.p7!==undefined) x.d7 = cur - e.p7;
+    out[f] = x;
+  }
+  return {...s, s:out};
+}
 
 const $ = id => document.getElementById(id);
 const eur = m => (m/1000).toFixed(3).replace(".", ",");
@@ -128,12 +184,21 @@ async function refresh(){
   drawHeader();
   if(!meta) return;
   const keys = tileKeys(loc.lat, loc.lon, loc.r);
-  await loadTiles(keys);
-  const all = [];
-  for(const k of keys) for(const s of tiles[k]){
-    const d = km(loc.lat,loc.lon,s.a,s.o);
-    if(d<=loc.r) all.push({...s, d});
+  const [ , ok] = await Promise.all([loadTiles(keys), fetchLive()]);
+  const all = [], seen = new Set();
+  for(const k of keys) for(const s0 of tiles[k]){
+    const d = km(loc.lat,loc.lon,s0.a,s0.o);
+    if(d>loc.r) continue;
+    let s = {...s0, d};
+    const L = ok && live.data[s.i];
+    if(L){ s = restat({...s, p:L.p, r:L.r, au:L.au||s.au}); seen.add(s.i); }
+    all.push(s);
   }
+  if(ok) for(const [id,L] of Object.entries(live.data)){
+    if(seen.has(id) || !L.a) continue;
+    all.push({i:id, a:L.a, o:L.o, cp:L.cp, ad:L.ad, v:L.v, p:L.p, r:L.r, au:L.au, d:km(loc.lat,loc.lon,L.a,L.o)});
+  }
+  drawFoot(ok);
   const withF = all.filter(s=>s.p[fuel]);
   const recent = withF.filter(s=>Date.now()/1000 - s.p[fuel][1] < 7*86400);
   shown = withF.sort((x,y)=> sortBy==="prix" ? (x.p[fuel][0]-y.p[fuel][0]) || (x.d-y.d) : x.d-y.d);
@@ -241,7 +306,16 @@ async function openStation(s){
   }catch(err){ $("ch").innerHTML = `<p class="mut">Historique indisponible.</p>` }
 }
 
+function drawFoot(ok){
+  const hm = d=>d.toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"});
+  const g = new Date(meta.generated*1000);
+  const src = ok ? `Prix <b>en direct</b> (source officielle prix-carburants.gouv.fr), chargés à ${hm(new Date(live.at))}.`
+                 : `Prix du ${g.toLocaleDateString("fr-FR")} à ${hm(g)} (direct indisponible pour le moment).`;
+  $("foot").innerHTML = `${src} ${meta.hist_start?"Statistiques sur les 90 jours depuis le "+new Date(meta.hist_start).toLocaleDateString("fr-FR")+", recalculées chaque jour.":""} Les prix vieux de plus de 7 jours sont grisés. Enseignes : © contributeurs OpenStreetMap.`;
+}
+
 // ---- événements
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&meta)refresh()});
 $("fuels").onclick = e=>{const f=e.target.dataset.f;if(f){fuel=f;store.set("fuel",f);refresh()}};
 $("radii").onclick = e=>{const r=+e.target.dataset.r;if(r){loc={...loc,r};store.set("loc",loc);refresh()}};
 $("locBtn").onclick = ()=>$("panel").classList.toggle("open");
@@ -273,8 +347,6 @@ $("sheet").onclick = e=>{if(e.target.id==="sheet")$("sheet").classList.remove("o
 (async()=>{
   drawHeader();
   try{ meta = await getJSON("data/meta.json") }catch(e){ $("list").innerHTML=`<div class="empty">Données pas encore publiées. Réessaie dans quelques minutes.</div>`; return }
-  const g = new Date(meta.generated*1000);
-  $("foot").innerHTML = `Prix officiels (prix-carburants.gouv.fr), mis à jour le ${g.toLocaleDateString("fr-FR")} à ${g.toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"})}. ${meta.hist_start?"Statistiques sur les 90 jours depuis le "+new Date(meta.hist_start).toLocaleDateString("fr-FR")+".":"Statistiques en cours de calcul."} Les prix vieux de plus de 7 jours sont grisés. Enseignes : © contributeurs OpenStreetMap.`;
   refresh();
 })();
 </script>
